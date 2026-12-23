@@ -126,6 +126,7 @@ class NetworkBuilder:
             for unit in units:
                 layers.append(dense_func(in_size, unit))
                 layers.append(self.activations_factory.create(activation))
+                in_size = unit
 
                 if not need_norm:
                     continue
@@ -135,7 +136,6 @@ class NetworkBuilder:
                     layers.append(torch.nn.LayerNorm(unit))
                 elif norm_func_name == 'batch_norm':
                     layers.append(torch.nn.BatchNorm1d(unit))
-                in_size = unit
 
             return nn.Sequential(*layers)
 
@@ -741,10 +741,11 @@ class A2CResnetBuilder(NetworkBuilder):
                 if self.require_rewards:
                     rnn_in_size += 1
                 if self.require_last_actions:
-                    rnn_in_size += actions_num
+                    rnn_in_size += sum(actions_num) if self.is_multi_discrete else actions_num
 
                 self.rnn = self._build_rnn(self.rnn_name, rnn_in_size, self.rnn_units, self.rnn_layers)
-                #self.layer_norm = torch.nn.LayerNorm(self.rnn_units)
+                if self.rnn_ln:
+                    self.layer_norm = torch.nn.LayerNorm(self.rnn_units)
 
             mlp_args = {
                 'input_size': mlp_input_size,
@@ -762,6 +763,8 @@ class A2CResnetBuilder(NetworkBuilder):
 
             if self.is_discrete:
                 self.logits = torch.nn.Linear(out_size, actions_num)
+            if self.is_multi_discrete:
+                self.logits = nn.ModuleList([nn.Linear(out_size, num) for num in actions_num])
             if self.is_continuous:
                 self.mu = torch.nn.Linear(out_size, actions_num)
                 self.mu_act = self.activations_factory.create(self.space_config['mu_activation']) 
@@ -769,6 +772,10 @@ class A2CResnetBuilder(NetworkBuilder):
                 self.sigma_act = self.activations_factory.create(self.space_config['sigma_activation']) 
                 sigma_init = self.init_factory.create(**self.space_config['sigma_init'])
                 self.min_sigma, self.max_sigma = read_sigma_bounds(self.space_config)
+                self.logstd_bounds = self.space_config.get('logstd_bounds', None)
+                self.sigma_parametrization = self.space_config.get('sigma_parametrization', 'exp')
+                if self.sigma_parametrization == 'scalar':
+                    self.sigma_parametrization = 'linear'
 
                 if self.fixed_sigma:
                     self.sigma = nn.Parameter(torch.zeros(actions_num, requires_grad=True, dtype=torch.float32), requires_grad=True)
@@ -787,6 +794,9 @@ class A2CResnetBuilder(NetworkBuilder):
 
             if self.is_discrete:
                 mlp_init(self.logits.weight)
+            if self.is_multi_discrete:
+                for head in self.logits:
+                    mlp_init(head.weight)
             if self.is_continuous:
                 mu_init(self.mu.weight)
                 if self.fixed_sigma:
@@ -799,10 +809,16 @@ class A2CResnetBuilder(NetworkBuilder):
         def forward(self, obs_dict):
             if self.require_rewards or self.require_last_actions:
                 obs = obs_dict['obs']['observation']
-                reward = obs_dict['obs']['reward']
-                last_action = obs_dict['obs']['last_action']
-                if self.is_discrete:
-                    last_action = torch.nn.functional.one_hot(last_action.long(), num_classes=self.actions_num)
+                if self.require_rewards:
+                    reward = obs_dict['obs']['reward']
+                if self.require_last_actions:
+                    last_action = obs_dict['obs']['last_action']
+                    if self.is_discrete:
+                        last_action = torch.nn.functional.one_hot(last_action.long(), num_classes=self.actions_num)
+                    elif self.is_multi_discrete:
+                        last_action = torch.cat([
+                            torch.nn.functional.one_hot(last_action[..., i].long(), num_classes=num)
+                            for i, num in enumerate(self.actions_num)], dim=-1)
             else:
                 obs = obs_dict['obs']
             if self.permute_input:
@@ -860,6 +876,9 @@ class A2CResnetBuilder(NetworkBuilder):
             if self.is_discrete:
                 logits = self.logits(out)
                 return logits, value, states
+
+            if self.is_multi_discrete:
+                return [head(out) for head in self.logits], value, states
 
             if self.is_continuous:
                 mu = self.mu_act(self.mu(out))
